@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Firmware: meter readings recover after a data gap.** The sanity filter rejected any reading more than 10 kWh (5 m³ gas) above the last one, so after a long gap, or a meter swap, every reading was rejected until the tap restarted. A new level is now accepted once it arrives 3 times in a row; a single bad frame still can't get through. Same for the export meter.
+- **Firmware: gas kWh total no longer re-initialises.** After a restart, if the first gas reading was slightly old (just below the saved one) or more than 50 m³ above it, the running total was recalculated from scratch as m³ × today's factor. The total could jump, which put false gas use in HA's Energy dashboard. It now only starts once, counts on after a gap, and keeps going if the reading ever goes backwards. After a gap of more than 5 m³, gas power skips the reading that ends it, since that rise covers the whole gap.
+- **Firmware: "no value" readings skipped.** Attributes the meter sends as ZCL "invalid" (every bit set, e.g. `FFFFFFFFFFFF`; signed ints at their minimum) are ignored rather than published as ~2.8 × 10¹¹ kWh. A frame left with no attributes because of this isn't reported as a new `-empty` message kind.
+- **Firmware: start-up status frame not counted as damaged.** A `0x8000` Status frame at IHD start-up is length + 5 bytes (not + 7) with a valid checksum, so it was counted as a damaged frame. It's now accepted (never for meter data), and `M8000` is in the known list.
+- **Firmware: new-message-kind cap.** After 50 different new kinds, every further frame of a new kind was reported again (the cap stopped them being remembered, not reported). It now stops reporting at the cap.
+- **Firmware: frames up to 512 bytes.** The UART debug buffer defaulted to 150 bytes, which could split a long frame in two (counted as two damaged frames).
+- **tools/decode_log.py:** same length + 5 and "invalid value" handling as the firmware.
+
 ## 2026-12-16
 
 - **Firmware: Electricity export meter** (attribute 0x0001) for solar users, by [DougMac (#9)](https://github.com/gaza1994/Geo-Trio-ii-tap/pull/9). **Off by default**: set `export_meter: "true"`.

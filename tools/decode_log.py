@@ -81,7 +81,9 @@ def decode(raw):
     if len(u) >= 7 and u[0] == 0x80 and u[1] == 0x28:   # Zigbee chip debug text
         f["text"] = "".join(chr(c) for c in u[7:] if 0x20 <= c < 0x7f).strip()
     if len(u) < 7: return f
-    if len(u) != ((u[2] << 8) | u[3]) + 7: return f
+    # normally len + 7 bytes; a 0x8000 Status frame at IHD start-up is len + 5 (valid checksum), never meter data
+    n = ((u[2] << 8) | u[3])
+    if len(u) != n + 7 and not (len(u) == n + 5 and f["type"] != 0x8002): return f
     x = 0
     for i, b in enumerate(u):
         if i != 4: x ^= b
@@ -111,6 +113,9 @@ def decode(raw):
         t = pl[i]; i += 1; sz = TYPE_SIZE.get(t, 0)
         if not sz or i + sz > len(pl): break
         v = int.from_bytes(bytes(pl[i:i + sz]), "little"); i += sz
+        # ZCL "invalid / not available": unsigned ints and enums all bits set, signed ints at their minimum
+        if ((0x20 <= t <= 0x27 or t in (0x30, 0x31)) and v == (1 << (sz * 8)) - 1) or \
+           (0x28 <= t <= 0x2f and v == 1 << (sz * 8 - 1)): continue
         if 0x28 <= t <= 0x2f and v >> (sz * 8 - 1): v -= 1 << (sz * 8)
         f["attrs"].append((attr, v))
     return f

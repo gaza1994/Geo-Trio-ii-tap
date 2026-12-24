@@ -88,10 +88,6 @@ globals:
   - { id: g_gas_cv,        type: float, restore_value: yes, initial_value: '40.3' }
   - { id: g_tariff_from_meter, type: bool, restore_value: yes, initial_value: 'false' }
   - { id: g_tariff_time,   type: uint32_t, restore_value: yes, initial_value: '0' }
-  # meter-reading sanity filters (not persisted)
-  - { id: g_last_elec_kwh, type: double, initial_value: '0' }
-  - { id: g_last_export_kwh, type: double, initial_value: '0' }
-  - { id: g_last_gas_m3,   type: double, initial_value: '0' }
   # gas kWh counted as it's used: each new m³ converted at the factor in force at that moment
   - { id: g_gas_kwh_total, type: double, restore_value: yes, initial_value: '0' }
   - { id: g_gas_kwh_base_m3, type: double, restore_value: yes, initial_value: '0' }
@@ -130,6 +126,7 @@ uart:
     after:
       delimiter: [0x03]
       timeout: 50ms
+      bytes: 512          # default is 150, which would split longer frames in two
     sequence:
       - lambda: |-
           static std::set<std::string> reported;
@@ -169,11 +166,12 @@ uart:
             else if (f.cmd != 0x01 && f.cmd != 0x0a) { snprintf(b, sizeof b, "E%u-C%04X-G%02X", ep(f.endpoint, f.cluster), f.cluster, f.cmd); sigs.push_back(b); }
             else {
               for (auto &a : f.attrs) { snprintf(b, sizeof b, "E%u-C%04X-A%04X", ep(a.endpoint, a.cluster), a.cluster, a.attr); sigs.push_back(b); }
-              if (f.attrs.empty()) { snprintf(b, sizeof b, "E%u-C%04X-G%02X-empty", ep(f.endpoint, f.cluster), f.cluster, f.cmd); sigs.push_back(b); }
+              if (f.attrs.empty() && !f.invalid_dropped) { snprintf(b, sizeof b, "E%u-C%04X-G%02X-empty", ep(f.endpoint, f.cluster), f.cluster, f.cmd); sigs.push_back(b); }
             }
             for (auto &s : sigs) {
               if (TRIO_KNOWN.count(s) || reported.count(s)) continue;
-              if (reported.size() < 50) reported.insert(s);
+              if (reported.size() >= 50) continue;   // cap reached: stop reporting rather than repeat on every frame
+              reported.insert(s);
               id(g_new_count) += 1;
               std::string hex = trio_hex(f.unescaped, 110);
               ESP_LOGW("trio", "NEW message kind %s: %s", s.c_str(), hex.c_str());
@@ -212,19 +210,23 @@ uart:
               switch (a.attr) {
                 case 0x0400: if (r > -20000 && r < 30000) { id(elec_power).publish_state(r); id(g_last_reading_ms) = millis(); } break;
                 case 0x0000: {
-                  double kwh = r / 1000.0;
-                  double last = id(g_last_elec_kwh);
-                  if (last == 0 || (kwh >= last && kwh - last < 10)) { id(g_last_elec_kwh) = kwh; id(elec_meter).publish_state(kwh); }
-                  else if (kwh < last && last - kwh < 0.05) ESP_LOGD("trio", "Ignored stale electricity reading %.3f (last %.3f)", kwh, last);
+                  static TrioMeterFilter flt;
+                  double kwh = r / 1000.0, last = flt.last;
+                  TrioCheck c = trio_meter_check(flt, kwh, 10, 0.05, 1);
+                  if (c == TRIO_ACCEPT_AFTER_GAP) ESP_LOGW("trio", "Electricity reading %.3f accepted after 3 consistent readings (last %.3f)", kwh, last);
+                  if (c == TRIO_ACCEPT || c == TRIO_ACCEPT_AFTER_GAP) id(elec_meter).publish_state(kwh);
+                  else if (c == TRIO_STALE) ESP_LOGD("trio", "Ignored stale electricity reading %.3f (last %.3f)", kwh, last);
                   else ESP_LOGW("trio", "Rejected electricity reading %.3f (last %.3f)", kwh, last);
                   break;
                 }
                 case 0x0001: {   // export register (CurrentSummationReceived), confirmed in issue #1
                   if (!${export_meter}) break;   // off unless export_meter: "true"
-                  double kwh = r / 1000.0;
-                  double last = id(g_last_export_kwh);
-                  if (last == 0 || (kwh >= last && kwh - last < 10)) { id(g_last_export_kwh) = kwh; id(elec_export_meter).publish_state(kwh); }
-                  else if (kwh < last && last - kwh < 0.05) ESP_LOGD("trio", "Ignored stale export reading %.3f (last %.3f)", kwh, last);
+                  static TrioMeterFilter flt;
+                  double kwh = r / 1000.0, last = flt.last;
+                  TrioCheck c = trio_meter_check(flt, kwh, 10, 0.05, 1);
+                  if (c == TRIO_ACCEPT_AFTER_GAP) ESP_LOGW("trio", "Export reading %.3f accepted after 3 consistent readings (last %.3f)", kwh, last);
+                  if (c == TRIO_ACCEPT || c == TRIO_ACCEPT_AFTER_GAP) id(elec_export_meter).publish_state(kwh);
+                  else if (c == TRIO_STALE) ESP_LOGD("trio", "Ignored stale export reading %.3f (last %.3f)", kwh, last);
                   else ESP_LOGW("trio", "Rejected export reading %.3f (last %.3f)", kwh, last);
                   break;
                 }
@@ -265,19 +267,28 @@ uart:
             } else if (a.endpoint == ${gas_ep} && a.cluster == 0x0702) {
               switch (a.attr) {
                 case 0x0000: {
-                  double m3 = r / 1000.0;
-                  double last = id(g_last_gas_m3);
-                  if (last == 0 || (m3 >= last && m3 - last < 5)) {
-                    id(g_last_gas_m3) = m3;
+                  static TrioMeterFilter flt;
+                  // after a reboot, start from the saved m3 so a slightly old first frame counts as stale
+                  if (flt.last == 0 && id(g_gas_kwh_base_m3) > 0) flt.last = id(g_gas_kwh_base_m3);
+                  double m3 = r / 1000.0, last = flt.last;
+                  TrioCheck c = trio_meter_check(flt, m3, 5, 0.05, 0.5);
+                  if (c == TRIO_ACCEPT_AFTER_GAP) ESP_LOGW("trio", "Gas reading %.3f accepted after 3 consistent readings (last %.3f)", m3, last);
+                  if (c == TRIO_ACCEPT || c == TRIO_ACCEPT_AFTER_GAP) {
                     id(gas_meter_m3).publish_state(m3);
                     double f = id(g_gas_cf) * id(g_gas_cv) / 3.6;
                     double base = id(g_gas_kwh_base_m3);
-                    if (base <= 0 || id(g_gas_kwh_total) <= 0 || m3 < base || m3 - base > 50) {
-                      // first ever reading (or meter swapped): start the running total from the meter itself
+                    if (id(g_gas_kwh_total) <= 0) {   // not base <= 0: a replacement meter can read exactly 0
+                      // first ever reading: start the running total from the meter itself
                       id(g_gas_kwh_total) = m3 * f;
                       id(g_gas_kwh_base_m3) = m3;
                       ESP_LOGI("trio", "Gas kWh total initialised at %.3f (%.3f m3 x %.4f)", id(g_gas_kwh_total), m3, f);
+                    } else if (base - m3 > 1) {
+                      // reading went well backwards (meter replaced?): keep the total, count on from the new reading.
+                      // Re-initialising here (as before) could make the total jump, which HA's Energy dashboard records as false gas use.
+                      ESP_LOGW("trio", "Gas meter went from %.3f to %.3f m3; kWh total kept, counting on from the new reading", base, m3);
+                      id(g_gas_kwh_base_m3) = m3;
                     } else if (m3 > base) {
+                      // any size of rise is real use (e.g. after a long gap), so the total never resets
                       double dk = (m3 - base) * f;
                       id(g_gas_kwh_total) += dk;
                       id(g_gas_kwh_base_m3) = m3;
@@ -287,11 +298,13 @@ uart:
                       uint32_t now = millis();
                       double hours = id(g_gas_change_ms) == 0 ? 0.5   // first change since boot: one reporting period
                                    : std::min<double>((now - id(g_gas_change_ms)) / 3600000.0, 0.5);
-                      if (hours > 0.05) id(gas_power).publish_state(dk / hours);
+                      // not after a gap of > 5 m3 (TRIO_ACCEPT_AFTER_GAP): that rise covers the whole gap, so it isn't a rate
+                      if (hours > 0.05 && c == TRIO_ACCEPT) id(gas_power).publish_state(dk / hours);
                       id(g_gas_change_ms) = now;
                     }
+                    // else: just below the saved base (stale frame): total unchanged
                     id(gas_meter_kwh).publish_state(id(g_gas_kwh_total));
-                  } else if (m3 < last && last - m3 < 0.05) ESP_LOGD("trio", "Ignored stale gas reading %.3f (last %.3f)", m3, last);
+                  } else if (c == TRIO_STALE) ESP_LOGD("trio", "Ignored stale gas reading %.3f (last %.3f)", m3, last);
                   else ESP_LOGW("trio", "Rejected gas reading %.3f (last %.3f)", m3, last);
                   break;
                 }

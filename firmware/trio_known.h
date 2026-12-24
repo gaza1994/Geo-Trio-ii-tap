@@ -194,6 +194,7 @@ static const std::set<std::string> TRIO_KNOWN = {
   "M0072",
   "M0514",
   "M7FFF",
+  "M8000",   // Status: acknowledges a command at IHD start-up (a len + 5 frame)
   "M8008",
   "M8009",
   "M800A",

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <cstdio>
+#include <cmath>
 
 struct TrioAttr { uint8_t endpoint; uint16_t cluster; uint16_t attr; int64_t raw; };
 
@@ -21,6 +22,7 @@ struct TrioFrame {
   bool cluster_specific = false;
   std::vector<uint8_t> payload;   // ZCL payload after the command byte
   std::vector<TrioAttr> attrs;    // decoded attributes (global read-response / report)
+  bool invalid_dropped = false;   // an attribute was skipped as ZCL "invalid / not available"
   std::vector<uint8_t> unescaped;
 };
 
@@ -58,7 +60,11 @@ static inline TrioFrame trio_decode(const std::vector<uint8_t> &raw) {
   // Verified on 6,797 captured frames; rejects frames damaged by dropped or merged bytes.
   if (u.size() < 7) return f;
   uint16_t len = (uint16_t(u[2]) << 8) | u[3];
-  if (u.size() != size_t(len) + 7) return f;
+  // Frames are normally len + 7 bytes. One exception: a 0x8000 Status frame at IHD start-up is exactly
+  // len + 5 with a valid checksum, so len + 5 is accepted for any type except meter data (0x8002).
+  uint16_t mtype = (uint16_t(u[0]) << 8) | u[1];
+  bool len_ok = u.size() == size_t(len) + 7 || (u.size() == size_t(len) + 5 && mtype != 0x8002);
+  if (!len_ok) return f;
   uint8_t x = 0;
   for (size_t i = 0; i < u.size(); i++) if (i != 4) x ^= u[i];
   if (x != u[4]) return f;
@@ -101,11 +107,37 @@ static inline TrioFrame trio_decode(const std::vector<uint8_t> &raw) {
     uint64_t v = 0;
     for (int k = sz - 1; k >= 0; k--) v = (v << 8) | pl[i + k];
     i += sz;
+    // ZCL "invalid / not available" markers: unsigned ints and enums with every bit set (e.g. uint48
+    // 0xFFFFFFFFFFFF), signed ints at their minimum (e.g. int24 0x800000). Skip them, so a meter that
+    // sends "no value" can never publish ~2.8e11 kWh or -8.4 MW into HA.
+    {
+      const uint64_t all = (sz >= 8) ? ~0ULL : ((1ULL << (sz * 8)) - 1);
+      bool unsigned_like = (type >= 0x20 && type <= 0x27) || type == 0x30 || type == 0x31;
+      bool invalid = (unsigned_like && v == all) ||
+                     (trio_type_signed(type) && v == (1ULL << (sz * 8 - 1)));
+      if (invalid) { f.invalid_dropped = true; continue; }
+    }
     int64_t sv = int64_t(v);
     if (trio_type_signed(type) && sz < 8 && ((v >> (sz * 8 - 1)) & 1)) sv = int64_t(v | (~0ULL << (sz * 8)));
     f.attrs.push_back({f.endpoint, f.cluster, attr, sv});
   }
   return f;
+}
+
+// ---- Sanity filter for meter totals (kWh / m3) ------------------------------------------
+// Accept a reading that rises by less than max_jump. A small dip (< stale) is an old frame.
+// Anything else is rejected, unless the same new level keeps coming (each within tol (tolerance) of the
+// one before): after 3 in a row it is accepted, so a data gap or meter swap can't block
+// readings until the next reboot, while a single bad frame still can't get through.
+struct TrioMeterFilter { double last = 0, cand = 0; int n = 0; };
+enum TrioCheck { TRIO_ACCEPT, TRIO_STALE, TRIO_REJECT, TRIO_ACCEPT_AFTER_GAP };
+static inline TrioCheck trio_meter_check(TrioMeterFilter &m, double v, double max_jump, double stale, double tol) {
+  if (m.last == 0 || (v >= m.last && v - m.last < max_jump)) { m.last = v; m.n = 0; return TRIO_ACCEPT; }
+  if (v < m.last && m.last - v < stale) return TRIO_STALE;
+  if (m.n > 0 && std::fabs(v - m.cand) < tol) m.n++; else m.n = 1;
+  m.cand = v;
+  if (m.n >= 3) { m.last = v; m.n = 0; return TRIO_ACCEPT_AFTER_GAP; }
+  return TRIO_REJECT;
 }
 
 // ---- IHD debug text (message type 0x8028) ----------------------------------------------
